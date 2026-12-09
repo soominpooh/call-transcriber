@@ -59,7 +59,7 @@ _BIZ_SUFFIX = (
     "주식회사|유한회사|협회|조합|재단|공사|공단|청|시청|구청|군청|주민센터|우체국|경찰서|소방서|"
     "가구|전기|설비|광고|기획|미디어|출판|인쇄|약품|제약|식품|농산|수산|축산|유통|무역|상회|철물|"
     "스튜디오|클리닉|피부과|안과|이비인후과|내과|외과|정형외과|소아과|산부인과|동물병원|헤어|네일|"
-    "PC방|모텔|펜션|리조트|골프|헬스|필라테스|요가|태권도|어린이집|유치원|대학교|고등학교|중학교|초등학교"
+    "PC방|모텔|펜션|리조트|골프|헬스|필라테스|태권도|어린이집|유치원|대학교|고등학교|중학교|초등학교"
 )
 _BIZ_RE = re.compile(rf"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9&]{{1,12}}?(?:{_BIZ_SUFFIX}))(?=[^가-힣]|[은는이가을를에의도와과랑요입이]|$)")
 _CORP_RE = re.compile(r"(?:\(주\)|㈜|주식회사|유한회사)\s?([가-힣A-Za-z0-9&]{2,12})")
@@ -68,20 +68,25 @@ _BIZ_STOP_PREFIX = {
     "근처", "저희", "우리", "그", "이", "저", "그쪽", "이쪽", "저쪽", "다른", "어느", "무슨", "고객", "콜",
     "동네", "옆", "앞", "뒤", "큰", "작은", "새", "가까운", "일반", "개인", "종합", "대형", "중고",
 }
+# 상호 뒤에 붙어 들어온 조사 ('레칸하고' → '레칸')
+_PARTICLE_TAIL = re.compile(r"(?:하고|이고|이랑|랑|에서|으로|입니다|이에요|예요|이요|도|은|는|이|가|을|를|에|의|로|요)$")
 _BIZ_STOP_WORDS = {"고객센터", "서비스", "센터", "시스템", "주식회사", "공사", "그룹", "청"}
 
 
 def find_businesses(text: str) -> list[str]:
     out = []
     for m in _CORP_RE.finditer(text):
-        out.append(m.group(1))
+        name = _PARTICLE_TAIL.sub("", m.group(1))
+        if len(name) >= 2:
+            out.append(name)
     for m in _BIZ_RE.finditer(text):
         name = m.group(1)
         prefix = re.sub(rf"(?:{_BIZ_SUFFIX})$", "", name)
         if not prefix or prefix in _BIZ_STOP_PREFIX or name in _BIZ_STOP_WORDS:
             continue
-        if len(name) < 3:
-            continue
+        suffix = name[len(prefix):]
+        if len(name) < 3 or (len(suffix) <= 2 and len(prefix) < 2):
+            continue  # '소요가'처럼 짧은 말에 우연히 업종 글자가 붙은 경우
         out.append(name)
     return out
 
@@ -97,7 +102,7 @@ _TITLES = ("과장|대리|부장|차장|팀장|실장|본부장|사장|부사장
            "주임|사원|매니저|소장|국장|회장|위원|작가|변호사|세무사|간호사|박사|고객|기자|목사|신부")
 # 사람 이름 뒤에 오는 표현
 _NAME_AFTER = re.compile(
-    r"(?<![가-힣])([가-힣]{2,4})(?=\s?(?:입니다|이에요|예요|이고요|이구요|고요|구요|이라고 합니다|라고 합니다|"
+    r"(?<![가-힣])([가-힣]{2,4})(?=\s?(?:입니다|이에요|예요|이고요|이구요|이라고 합니다|라고 합니다|"
     r"이라고 해요|라고 해요|씨|님))"
 )
 _NAME_BEFORE = re.compile(r"(?:성함은|이름은|저는|제 이름은|성함이)\s?([가-힣]{2,4}?)(?=[이]?(?:고|구|에|입|이|예|라|요|\s|$))")
@@ -150,7 +155,8 @@ def find_names(text: str) -> list[str]:
             # '박지영이고요' → '박지영이' 로 잡히면 끝의 '이' 제거
             if len(n) >= 4 and n.endswith("이"):
                 n = n[:-1]
-            if _plausible_name(n):
+            # 호칭 없이 잡힌 이름은 3글자만 인정 ('공부', '석동', '선정하라' 같은 오검출 방지)
+            if len(n) == 3 and _plausible_name(n):
                 out.append(n)
     return out
 
@@ -162,7 +168,7 @@ _REGION = ("서울특별시|서울시|서울|부산광역시|부산시|부산|�
            "광주광역시|광주시|광주|대전광역시|대전시|대전|울산광역시|울산시|울산|세종특별자치시|세종시|세종|"
            "경기도|경기|강원특별자치도|강원도|강원|충청북도|충북|충청남도|충남|전북특별자치도|전라북도|전북|"
            "전라남도|전남|경상북도|경북|경상남도|경남|제주특별자치도|제주도|제주")
-_ADDR_TOKEN = (r"[가-힣][가-힣0-9]{0,9}(?:시|군|구|읍|면|동|리|로|길|가)(?=[\s\d]|$|[은는이가에의로을를요,])"
+_ADDR_TOKEN = (r"[가-힣][가-힣0-9]{0,9}(?:시|군|구|읍|면|동|리|로|길|\d가)(?=[\s\d]|$|[은는이가에의로을를요,])"
                r"(?:\s?\d{1,5}(?:-\d{1,4})?(?:번지|번길|번|길)?)?")
 _BUILDING = r"(?:아파트|빌라|오피스텔|빌딩|타워|맨션|하우스|파크|팰리스|캐슬|자이|푸르지오|래미안|힐스테이트|더샵|프라자|상가|센터)"
 _ADDR_RE = re.compile(
@@ -177,8 +183,16 @@ def find_addresses(text: str) -> list[str]:
     out = []
     for m in _ADDR_RE.finditer(text):
         a = m.group(1).strip()
-        has_region = re.match(rf"(?:{_REGION})", a) is not None
-        units = re.findall(r"[가-힣0-9]+(?:시|군|구|읍|면|동|리|로|길)", a)
+        # 같은 말이 반복된 것('성죽길 성죽길 35', '78-1번지 78-1번지')은 한 번만
+        toks = []
+        for t in a.split():
+            if not toks or toks[-1] != t:
+                toks.append(t)
+        a = " ".join(toks)
+        rm = re.match(rf"(?:{_REGION})(?=\s|$)", a)
+        has_region = rm is not None
+        rest = a[rm.end():] if rm else a
+        units = re.findall(r"[가-힣][가-힣0-9]+(?:시|군|구|읍|면|동|리|로|길)", rest)
         has_num = re.search(r"\d", a) is not None
         has_road = re.search(r"[가-힣0-9](?:로|길)(?:\s|\d|$)", a) is not None
         # '강남역 근처', '이번 주' 같은 오검출을 막기 위해 조건을 건다
@@ -235,6 +249,14 @@ class Info:
                     or self.contact or self.caller_phone)
 
 
+def _drop_contained(items: list[str], limit: int = 0) -> list[str]:
+    """다른 결과에 통째로 들어 있는 짧은 결과는 뺀다 ('복지협회' ⊂ '한국근로복지협회')."""
+    keys = [x.replace(" ", "") for x in items]
+    out = [x for x, k in zip(items, keys)
+           if not any(k != o and k in o for o in keys)]
+    return out[:limit] if limit else out
+
+
 def _uniq(items: list[str]) -> list[str]:
     seen, out = set(), []
     for x in items:
@@ -260,9 +282,9 @@ def extract(text: str, file_stem: str = "") -> Info:
     biz = {b.replace(" ", "") for b in info.businesses}
     info.names = [n for n in info.names if n.replace(" ", "") not in biz]
     info.names = _uniq(info.names)
-    info.businesses = _uniq(info.businesses)
+    info.businesses = _drop_contained(_uniq(info.businesses))
     info.phones = [p for p in _uniq(info.phones) if p != info.caller_phone]
-    info.addresses = _uniq(info.addresses)
+    info.addresses = _drop_contained(_uniq(info.addresses), limit=3)
     return info
 
 
