@@ -193,7 +193,8 @@ def find_addresses(text: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # 파일명 (갤럭시 통화 녹음: '통화 녹음 홍길동_231209_143015.m4a')
 # --------------------------------------------------------------------------- #
-_GALAXY_RE = re.compile(r"^통화\s*녹음\s*(.+?)_(\d{6})_(\d{6})$")
+# 공백 대신 '_'로 바뀐 이름('통화_녹음_홍길동_231209_143015')도 읽는다.
+_GALAXY_RE = re.compile(r"^통화[\s_]*녹음[\s_]*(.+?)_(\d{6})_(\d{6})(?:\s*\(\d+\))?$")
 
 
 def from_filename(stem: str) -> dict:
@@ -201,12 +202,20 @@ def from_filename(stem: str) -> dict:
     if not m:
         return {}
     who, d, t = m.groups()
+    who = who.replace("_", " ").strip()
     info = {"datetime": f"20{d[:2]}-{d[2:4]}-{d[4:]} {t[:2]}:{t[2:4]}:{t[4:]}"}
     digits = re.sub(r"\D", "", who)
-    if len(digits) >= 8 and len(digits) >= len(who.replace("-", "").replace(" ", "")) - 1:
-        info["phone"] = _format_phone(digits)
+    if who.lstrip().startswith("+82") and digits.startswith("82"):
+        digits = "0" + digits[2:]   # 국제번호 표기(+82 10-…)
+    if digits and len(digits) >= len(re.sub(r"[\s\-+]", "", who)) - 1:   # 숫자로만 된 이름 = 번호
+        if 8 <= len(digits) <= 11 and (digits[0] == "0" or digits[0] == "1" and len(digits) == 8):
+            info["phone"] = _format_phone(digits)
+        else:
+            # 앞에 다른 숫자가 붙은 번호(예: 77 + 01012345678)는 휴대폰 번호 부분만 읽는다
+            m2 = re.search(r"01[016789]\d{7,8}$", digits)
+            info["phone"] = _format_phone(m2.group(0)) if m2 else digits
     else:
-        info["contact"] = who.strip()
+        info["contact"] = who
     return info
 
 
