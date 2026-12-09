@@ -8,3 +8,4 @@ sherpa-onnx==2.0.3
 av==19.0.2
 numpy==2.5.5
 tkinterdnd2==0.7.0
+truststore==0.10.5

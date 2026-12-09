@@ -12,11 +12,21 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
+
+# 회사망·백신이 HTTPS를 검사하는 PC에서는 그쪽 인증서가 Windows에만 등록돼 있어
+# Python 기본 인증서 목록으로는 모델 다운로드가 CERTIFICATE_VERIFY_FAILED로 실패한다.
+# truststore는 운영체제의 인증서 저장소로 검증하게 해 준다 (검증을 끄는 것이 아님).
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:  # 없거나 지원하지 않는 환경이면 기본 동작
+    pass
 
 # onnxruntime(파이썬 패키지)를 sherpa-onnx보다 먼저 로드해야 한다.
 # 두 패키지가 각자 onnxruntime 라이브러리를 들고 있는데, 먼저 로드된(더 새로운)
@@ -139,18 +149,47 @@ def get_whisper(name: str, progress: ProgressFn = _noop):
             progress(f"음성 인식 모델 다운로드 중 ({name}) — 최초 1회만, 수 분 걸릴 수 있습니다", None)
         else:
             progress(f"음성 인식 모델 불러오는 중 ({name})", None)
-        model = WhisperModel(
-            name,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=os.cpu_count() or 4,
-            download_root=str(models_dir()),
-        )
+        try:
+            model = WhisperModel(
+                name,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=os.cpu_count() or 4,
+                download_root=str(models_dir()),
+            )
+        except Exception as e:
+            if _is_network_error(e):
+                raise RuntimeError(f"음성 인식 모델 다운로드 실패: {e}{_NET_HELP}") from e
+            raise
         _whisper_cache[name] = model
         return model
 
 
+_NET_HELP = ("\n\n모델을 내려받지 못했습니다. 회사망·백신 프로그램이 인터넷 연결을 막거나 검사하는 경우 생깁니다.\n"
+             "해결: 이 프로그램이 이미 동작하는 PC의 CallTranscriber 폴더 안 'models' 폴더를\n"
+             "이 PC의 CallTranscriber 폴더에 그대로 복사한 뒤 다시 변환하세요.")
+
+
+def _is_network_error(e: BaseException) -> bool:
+    import ssl
+    while e is not None:
+        if isinstance(e, (ssl.SSLError, urllib.error.URLError, ConnectionError, TimeoutError)) \
+                or "CERTIFICATE_VERIFY_FAILED" in str(e) or "SSL" in type(e).__name__:
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def _download(url: str, dest: Path, label: str, progress: ProgressFn) -> None:
+    try:
+        _download_raw(url, dest, label, progress)
+    except Exception as e:
+        if _is_network_error(e):
+            raise RuntimeError(f"{label} 다운로드 실패: {e}{_NET_HELP}") from e
+        raise
+
+
+def _download_raw(url: str, dest: Path, label: str, progress: ProgressFn) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
