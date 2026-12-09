@@ -34,6 +34,7 @@ jobs:
             $t = Get-Content -Encoding UTF8 (Join-Path $out $f) -Raw
             Write-Output $t
             if ($t -notmatch "화자2") { throw "$f : speaker separation missing" }
+            if ($t -notmatch "주요 정보") { throw "$f : info header missing" }
           }
           # 테스트하며 받은 모델은 배포물에 넣지 않는다
           Remove-Item -Recurse -Force "dist\CallTranscriber\models" -ErrorAction SilentlyContinue

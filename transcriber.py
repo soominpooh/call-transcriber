@@ -81,6 +81,7 @@ class Options:
     speakers: bool = True
     num_speakers: int = 2          # -1 = 자동
     language: str = "ko"
+    extract_info: bool = True      # 이름·상호·전화번호·주소를 맨 위에 정리
     output_dir: Optional[Path] = None  # None이면 원본과 같은 폴더
 
 
@@ -470,7 +471,12 @@ def fmt_time(sec: float, long: bool) -> str:
 
 def render(result: Result, opts: Options) -> str:
     long = result.duration >= 3600
-    out = [
+    out = []
+    if opts.extract_info:
+        from extract import extract, render_info
+        spoken = " ".join(ln.text for ln in result.lines)
+        out += render_info(extract(spoken, result.source.stem))
+    out += [
         f"파일: {result.source.name}",
         f"길이: {fmt_time(result.duration, long)}",
         f"변환: {datetime.now():%Y-%m-%d %H:%M}  (모델: {opts.model})",
@@ -593,10 +599,12 @@ def main_cli(argv: list[str]) -> int:
     ap.add_argument("--no-speakers", action="store_true")
     ap.add_argument("--speakers", type=int, default=2, help="화자 수 (-1 = 자동)")
     ap.add_argument("--out", type=Path, default=None, help="저장 폴더 (기본: 원본과 같은 폴더)")
+    ap.add_argument("--no-extract", action="store_true", help="이름·상호·전화번호·주소 정리 안 함")
     a = ap.parse_args(argv)
 
     opts = Options(model=a.model, timestamps=not a.no_timestamps, speakers=not a.no_speakers,
-                   num_speakers=a.speakers, output_dir=a.out)
+                   num_speakers=a.speakers, output_dir=a.out,
+                   extract_info=not a.no_extract)
     files = collect_audio_files(a.inputs)
     if not files:
         print("오디오 파일을 찾지 못했습니다.")

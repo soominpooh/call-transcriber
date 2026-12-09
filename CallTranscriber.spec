@@ -14,7 +14,7 @@ a = Analysis(
     pathex=[],
     binaries=binaries,
     datas=datas,
-    hiddenimports=hiddenimports + ["transcriber"],
+    hiddenimports=hiddenimports + ["transcriber", "extract"],
     excludes=["torch", "tensorflow", "matplotlib", "IPython", "pytest", "PIL"],
     noarchive=False,
 )

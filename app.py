@@ -131,6 +131,12 @@ class App:
                                      state="readonly", width=14)
         self.nspk_box.pack(side="left", padx=6)
 
+        row1b = ttk.Frame(opt)
+        row1b.pack(fill="x", padx=8, pady=(2, 2))
+        self.info_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row1b, text="이름·상호·전화번호·주소를 찾아 맨 위에 정리",
+                        variable=self.info_var).pack(side="left")
+
         row2 = ttk.Frame(opt)
         row2.pack(fill="x", padx=8, pady=(2, 8))
         ttk.Label(row2, text="저장 위치").pack(side="left")
@@ -194,6 +200,7 @@ class App:
             self.nspk_var.set(s["num_speakers"])
         self.ts_var.set(bool(s.get("timestamps", True)))
         self.spk_var.set(bool(s.get("speakers", True)))
+        self.info_var.set(bool(s.get("extract_info", True)))
         self.outmode_var.set(s.get("outmode", "same"))
         self.outdir_var.set(s.get("outdir", ""))
         self._sync_spk()
@@ -202,6 +209,7 @@ class App:
     def _save_settings(self):
         s = {"model": self.model_var.get(), "num_speakers": self.nspk_var.get(),
              "timestamps": self.ts_var.get(), "speakers": self.spk_var.get(),
+             "extract_info": self.info_var.get(),
              "outmode": self.outmode_var.get(), "outdir": self.outdir_var.get()}
         try:
             self.settings_path.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -332,6 +340,7 @@ class App:
             speakers=self.spk_var.get(),
             num_speakers=self.T.SPEAKER_CHOICES[self.nspk_var.get()],
             output_dir=out_dir,
+            extract_info=self.info_var.get(),
         )
 
     def start(self):
