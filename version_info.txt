@@ -1,0 +1,28 @@
+# PyInstaller가 exe에 넣는 제품 정보 (파일 속성 → 자세히에 표시됨)
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable('041204B0', [
+        StringStruct('CompanyName', 'CallTranscriber'),
+        StringStruct('FileDescription', '통화 녹음 텍스트 변환기'),
+        StringStruct('FileVersion', '1.1.0'),
+        StringStruct('InternalName', 'CallTranscriber'),
+        StringStruct('LegalCopyright', 'CallTranscriber'),
+        StringStruct('OriginalFilename', 'CallTranscriber.exe'),
+        StringStruct('ProductName', '통화 녹음 텍스트 변환기'),
+        StringStruct('ProductVersion', '1.1.0')
+      ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [0x0412, 1200])])
+  ]
+)

@@ -25,6 +25,12 @@ except Exception:  # 드래그 앤 드롭 라이브러리가 없어도 앱은 �
     HAS_DND = False
 
 
+def resource_path(name: str) -> Path:
+    """exe 안에 함께 묶인 파일 경로 (개발 중에는 이 파일 옆)."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / name
+
+
 def open_path(p: Path) -> None:
     if sys.platform.startswith("win"):
         os.startfile(str(p))  # type: ignore[attr-defined]
@@ -46,7 +52,12 @@ class App:
         self.settings_path = T.app_dir() / "settings.json"
 
         root.title(APP_TITLE)
-        root.geometry("900x720")
+        root.geometry("900x780")
+        if sys.platform.startswith("win"):
+            try:
+                root.iconbitmap(str(resource_path("app.ico")))
+            except tk.TclError:
+                pass
         root.minsize(760, 560)
         self._setup_fonts()
         self._build()
@@ -136,6 +147,21 @@ class App:
         self.info_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row1b, text="이름·상호·전화번호·주소를 찾아 맨 위에 정리",
                         variable=self.info_var).pack(side="left")
+        self.vocab_text = ""        # 자주 나오는 단어 (한 줄에 하나)
+        self.fix_text = ""          # 자동 교정 (틀린 말 => 바른 말)
+        self.vocab_btn = ttk.Button(row1b, text="자주 나오는 단어·교정…", command=self.edit_vocab)
+        self.vocab_btn.pack(side="right")
+
+        row1c = ttk.Frame(opt)
+        row1c.pack(fill="x", padx=8, pady=(2, 2))
+        self.voice_var = tk.BooleanVar(value=True)
+        self.voice_chk = ttk.Checkbutton(row1c, text="등록한 내 목소리로 '나 / 상대방' 구분",
+                                         variable=self.voice_var)
+        self.voice_chk.pack(side="left")
+        self.voice_status = tk.StringVar()
+        ttk.Label(row1c, textvariable=self.voice_status, foreground="#555").pack(side="left", padx=8)
+        ttk.Button(row1c, text="등록 지우기", command=self.clear_voice).pack(side="right")
+        ttk.Button(row1c, text="내 목소리 등록…", command=self.enroll_voice).pack(side="right", padx=4)
 
         row2 = ttk.Frame(opt)
         row2.pack(fill="x", padx=8, pady=(2, 8))
@@ -179,6 +205,129 @@ class App:
 
         self._sync_spk()
         self._sync_out()
+        self._sync_voice()
+
+    def _sync_voice(self):
+        import voice
+        n = voice.profile_count()
+        if n:
+            self.voice_status.set(f"(등록됨: 목소리 조각 {n}개)")
+            self.voice_chk.configure(state="normal")
+        else:
+            self.voice_status.set("(등록 안 됨 — 통화를 하나 변환한 뒤 등록하세요)")
+            self.voice_chk.configure(state="disabled")
+
+    # ------------------------------------------------------------ 단어·교정
+    def edit_vocab(self):
+        win = tk.Toplevel(self.root)
+        win.title("자주 나오는 단어 · 자동 교정")
+        win.geometry("620x560")
+        win.transient(self.root)
+        win.grab_set()
+        ttk.Label(win, text="자주 나오는 단어 (한 줄에 하나) — 음성 인식이 이 단어로 받아쓰도록 돕습니다.\n"
+                            "회사·제품·업무 용어처럼 자꾸 틀리게 나오는 말을 적으세요.\n너무 많으면 역효과가 날 수 있습니다(20개 이내 권장).",
+                  justify="left").pack(anchor="w", padx=10, pady=(10, 4))
+        t1 = ScrolledText(win, height=10, wrap="word")
+        t1.pack(fill="both", expand=True, padx=10)
+        t1.insert("1.0", self.vocab_text)
+        ttk.Label(win, text="자동 교정 (한 줄에 하나, '틀린 말 => 바른 말') — 결과에서 그대로 바꿔 줍니다.\n"
+                            "예)  글로버지협회 => 근로복지협회",
+                  justify="left").pack(anchor="w", padx=10, pady=(10, 4))
+        t2 = ScrolledText(win, height=8, wrap="word")
+        t2.pack(fill="both", expand=True, padx=10)
+        t2.insert("1.0", self.fix_text)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+
+        def save():
+            self.vocab_text = t1.get("1.0", "end").strip()
+            self.fix_text = t2.get("1.0", "end").strip()
+            self._save_settings()
+            n1 = len(self.T.parse_vocab(self.vocab_text))
+            n2 = len(self.T.parse_corrections(self.fix_text))
+            self.status_var.set(f"저장됨 — 단어 {n1}개, 교정 {n2}개 (다음 변환부터 적용)")
+            win.destroy()
+
+        ttk.Button(bar, text="저장", command=save).pack(side="right")
+        ttk.Button(bar, text="취소", command=win.destroy).pack(side="right", padx=6)
+
+    # ------------------------------------------------------------ 내 목소리
+    def enroll_voice(self):
+        it = self._current_item()
+        if not it or it["result"] is None or not it["result"].lines:
+            messagebox.showinfo(APP_TITLE, "먼저 통화를 하나 변환한 뒤, 목록에서 그 파일을 선택하고 눌러 주세요.\n"
+                                           "그 통화에서 내가 말한 문장을 골라 목소리를 등록합니다.")
+            return
+        r = it["result"]
+        lines = [ln for ln in r.lines if ln.end - ln.start >= 0.8]
+        long = r.duration >= 3600
+
+        win = tk.Toplevel(self.root)
+        win.title("내 목소리 등록")
+        win.geometry("760x560")
+        win.transient(self.root)
+        win.grab_set()
+        ttk.Label(win, text=f"{r.source.name}\n\n내가 말한 문장을 골라 주세요 (클릭으로 여러 개 선택). "
+                            "길고 또렷한 문장 5개 이상이 좋습니다.\n상대방 말이 섞인 줄은 피해 주세요. "
+                            "여러 통화에서 나눠 등록하면 더 정확해집니다.",
+                  justify="left", wraplength=720).pack(anchor="w", padx=10, pady=(10, 6))
+        wrap = ttk.Frame(win)
+        wrap.pack(fill="both", expand=True, padx=10)
+        lb = tk.Listbox(wrap, selectmode="multiple", activestyle="none",
+                        font=(tkfont.nametofont("TkTextFont").actual("family"), 10))
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for ln in lines:
+            who = f"{ln.speaker}: " if ln.speaker else ""
+            lb.insert("end", f"[{self.T.fmt_time(ln.start, long)}] {who}{ln.text}")
+        info = tk.StringVar(value="선택: 0개, 0초")
+
+        def on_sel(_e=None):
+            sel = lb.curselection()
+            secs = sum(lines[i].end - lines[i].start for i in sel)
+            info.set(f"선택: {len(sel)}개, {secs:.0f}초" + ("" if secs >= 10 else "  (10초 이상 권장)"))
+
+        lb.bind("<<ListboxSelect>>", on_sel)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=10)
+        ttk.Label(bar, textvariable=info).pack(side="left")
+
+        def do_enroll():
+            sel = lb.curselection()
+            if not sel:
+                messagebox.showwarning(APP_TITLE, "내가 말한 문장을 하나 이상 골라 주세요.", parent=win)
+                return
+            spans = [(lines[i].start, lines[i].end) for i in sel]
+            win.configure(cursor="watch")
+            win.update()
+            try:
+                import voice
+                n = voice.enroll(r.source, spans)
+            except Exception as e:
+                win.configure(cursor="")
+                messagebox.showerror(APP_TITLE, f"등록하지 못했습니다:\n{e}", parent=win)
+                return
+            win.destroy()
+            self.voice_var.set(True)
+            self._sync_voice()
+            self._save_settings()
+            # 다시 변환할 수 있도록 상태를 돌려 둔다
+            for iid, v in self.items.items():
+                if v["status"] == "완료":
+                    self._set_status(iid, "대기(다시 변환 가능)")
+            messagebox.showinfo(APP_TITLE, f"내 목소리를 등록했습니다 (조각 {n}개).\n"
+                                           "[변환 시작]을 누르면 '나 / 상대방'으로 다시 변환합니다.")
+
+        ttk.Button(bar, text="등록", command=do_enroll).pack(side="right")
+        ttk.Button(bar, text="취소", command=win.destroy).pack(side="right", padx=6)
+
+    def clear_voice(self):
+        import voice
+        if voice.profile_count() and messagebox.askyesno(APP_TITLE, "등록한 내 목소리를 지울까요?"):
+            voice.clear_profile()
+            self._sync_voice()
 
     def _sync_spk(self):
         self.nspk_box.configure(state="readonly" if self.spk_var.get() else "disabled")
@@ -201,15 +350,20 @@ class App:
         self.ts_var.set(bool(s.get("timestamps", True)))
         self.spk_var.set(bool(s.get("speakers", True)))
         self.info_var.set(bool(s.get("extract_info", True)))
+        self.vocab_text = s.get("vocab", "")
+        self.fix_text = s.get("corrections", "")
+        self.voice_var.set(bool(s.get("use_voice", True)))
         self.outmode_var.set(s.get("outmode", "same"))
         self.outdir_var.set(s.get("outdir", ""))
         self._sync_spk()
         self._sync_out()
+        self._sync_voice()
 
     def _save_settings(self):
         s = {"model": self.model_var.get(), "num_speakers": self.nspk_var.get(),
              "timestamps": self.ts_var.get(), "speakers": self.spk_var.get(),
              "extract_info": self.info_var.get(),
+             "vocab": self.vocab_text, "corrections": self.fix_text, "use_voice": self.voice_var.get(),
              "outmode": self.outmode_var.get(), "outdir": self.outdir_var.get()}
         try:
             self.settings_path.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -341,6 +495,9 @@ class App:
             num_speakers=self.T.SPEAKER_CHOICES[self.nspk_var.get()],
             output_dir=out_dir,
             extract_info=self.info_var.get(),
+            vocab=self.T.parse_vocab(self.vocab_text),
+            corrections=self.T.parse_corrections(self.fix_text),
+            use_voice=self.voice_var.get(),
         )
 
     def start(self):
@@ -412,7 +569,7 @@ class App:
                 # 파일 안에서의 진행률: 음성 인식 85%, 화자 구분 15%
                 if msg.startswith("음성 인식"):
                     f = frac * (0.85 if spk else 1.0)
-                elif msg.startswith("화자 구분"):
+                elif msg.startswith(("화자 구분", "내 목소리")):
                     f = 0.85 + frac * 0.15
                 elif msg == "완료":
                     f = 1.0

@@ -15,8 +15,20 @@ jobs:
         with:
           python-version: "3.12"
 
+      # PyInstaller의 실행 부분(bootloader)을 직접 컴파일한다.
+      # 미리 만들어진 bootloader는 악성코드에도 흔히 쓰여 백신이 오탐하는 일이 잦다.
+      - name: Build PyInstaller bootloader from source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.22.3 https://github.com/pyinstaller/pyinstaller.git "$env:RUNNER_TEMP\pyinstaller"
+          Push-Location "$env:RUNNER_TEMP\pyinstaller\bootloader"
+          python ./waf all --target-arch=64bit
+          if ($LASTEXITCODE -ne 0) { throw "bootloader build failed" }
+          Pop-Location
+          pip install "$env:RUNNER_TEMP\pyinstaller"
+
       - name: Install dependencies
-        run: pip install -r requirements.txt pyinstaller==6.22.3
+        run: pip install -r requirements.txt
 
       - name: Build
         run: pyinstaller --noconfirm CallTranscriber.spec
@@ -36,8 +48,20 @@ jobs:
             if ($t -notmatch "화자2") { throw "$f : speaker separation missing" }
             if ($t -notmatch "주요 정보") { throw "$f : info header missing" }
           }
-          # 테스트하며 받은 모델은 배포물에 넣지 않는다
+          # 내 목소리 등록 → '나 / 상대방' 구분 경로 검사 (샘플의 첫 화자를 '나'로 등록)
+          $exe = "dist\CallTranscriber\CallTranscriber.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--cli", "samples\sample_call.m4a", "--enroll", "0.3-7.3,13.8-17.6") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "enroll exited with $($p.ExitCode)" }
+          $out2 = Join-Path $env:RUNNER_TEMP "out2"
+          $p = Start-Process -FilePath $exe -ArgumentList @("--cli", "samples\sample_call.m4a", "--model", "small", "--out", $out2) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "voice run exited with $($p.ExitCode)" }
+          $t = Get-Content -Encoding UTF8 (Join-Path $out2 "sample_call.txt") -Raw
+          Write-Output $t
+          if ($t -notmatch "나:" -or $t -notmatch "상대방:") { throw "voice-based separation missing" }
+          # 테스트하며 받은 모델·등록한 목소리는 배포물에 넣지 않는다
           Remove-Item -Recurse -Force "dist\CallTranscriber\models" -ErrorAction SilentlyContinue
+          Remove-Item -Force "dist\CallTranscriber\my_voice.npy" -ErrorAction SilentlyContinue
+          Remove-Item -Force "dist\CallTranscriber\settings.json" -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         with:

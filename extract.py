@@ -226,8 +226,10 @@ def from_filename(stem: str) -> dict:
             info["phone"] = _format_phone(digits)
         else:
             # 앞에 다른 숫자가 붙은 번호(예: 77 + 01012345678)는 휴대폰 번호 부분만 읽는다
-            m2 = re.search(r"01[016789]\d{7,8}$", digits)
-            info["phone"] = _format_phone(m2.group(0)) if m2 else digits
+            # 휴대폰(010…) 또는 지역번호(02, 031~064 …) 일반전화
+            m2 = (re.search(r"01[016789]\d{7,8}$", digits)
+                  or re.match(r"^\d{1,3}?(0(?:2\d{7,8}|[3-6][1-5]\d{7,8}|70\d{8}))$", digits))
+            info["phone"] = _format_phone(m2.group(m2.lastindex or 0)) if m2 else digits
     else:
         info["contact"] = who
     return info

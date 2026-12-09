@@ -82,6 +82,9 @@ class Options:
     num_speakers: int = 2          # -1 = 자동
     language: str = "ko"
     extract_info: bool = True      # 이름·상호·전화번호·주소를 맨 위에 정리
+    vocab: list = field(default_factory=list)        # 자주 나오는 단어 (음성 인식 힌트)
+    corrections: list = field(default_factory=list)  # (틀린 말, 바른 말) 자동 교정
+    use_voice: bool = True         # 등록한 내 목소리가 있으면 '나 / 상대방'으로 구분
     output_dir: Optional[Path] = None  # None이면 원본과 같은 폴더
 
 
@@ -98,7 +101,7 @@ class Result:
     source: Path
     duration: float
     lines: list[Line] = field(default_factory=list)
-    speaker_method: str = ""       # "stereo" / "diarization" / ""
+    speaker_method: str = ""       # "stereo" / "voice" / "diarization" / ""
     text: str = ""
     output_path: Optional[Path] = None
 
@@ -432,10 +435,10 @@ def _smooth(words: list[_Word], max_run: float = 1.0) -> None:
             changed = True
 
 
-def _group(words: list[_Word]) -> list[Line]:
+def _group(words: list[_Word], names: Optional[dict] = None) -> list[Line]:
     """같은 화자의 연속된 단어를 한 줄로 묶는다."""
-    # 처음 등장 순서대로 화자1, 화자2 ...
-    order: dict[int, str] = {}
+    # 이름이 없으면 처음 등장 순서대로 화자1, 화자2 ...
+    order: dict[int, str] = dict(names or {})
     for w in words:
         if w.spk not in order:
             order[w.spk] = f"화자{len(order) + 1}"
@@ -452,6 +455,29 @@ def _group(words: list[_Word]) -> list[Line]:
     for ln in lines:
         ln.text = ln.text.strip()
     return [ln for ln in lines if _has_content(ln.text)]
+
+
+def parse_vocab(text: str) -> list[str]:
+    """줄바꿈·쉼표로 구분된 단어 목록."""
+    import re
+    return [w.strip() for w in re.split(r"[\n,]", text or "") if w.strip()]
+
+
+def parse_corrections(text: str) -> list[tuple[str, str]]:
+    """'틀린 말 => 바른 말' 형식의 줄들. (=>, ->, →, = 모두 허용)"""
+    import re
+    out = []
+    for line in (text or "").splitlines():
+        m = re.match(r"\s*(.+?)\s*(?:=>|->|→|=)\s*(.+?)\s*$", line)
+        if m and m.group(1) != m.group(2):
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def apply_corrections(text: str, corrections) -> str:
+    for wrong, right in corrections:
+        text = text.replace(wrong, right)
+    return text
 
 
 def _has_content(text: str) -> bool:
@@ -483,6 +509,10 @@ def render(result: Result, opts: Options) -> str:
     ]
     if result.speaker_method == "stereo":
         out.append("화자 구분: 스테레오 채널 기준")
+    elif result.speaker_method == "voice":
+        out.append("화자 구분: 등록한 내 목소리 기준 (나 / 상대방)")
+    elif result.speaker_method == "voice-missing":
+        out.append("화자 구분: 등록한 내 목소리를 이 통화에서 찾지 못해 자동 추정으로 대신함 (틀릴 수 있음)")
     elif result.speaker_method == "diarization":
         out.append("화자 구분: 목소리 기준 자동 추정 (틀릴 수 있음)")
     out.append("")
@@ -538,6 +568,8 @@ def transcribe_file(path: Path, opts: Options, progress: ProgressFn = _noop,
         vad_parameters={"min_silence_duration_ms": 500},
         word_timestamps=opts.speakers,
         condition_on_previous_text=False,   # 통화 음성에서 반복·환각 줄이기
+        # 자주 나오는 단어를 힌트로 준다 (쉼표로 나열하는 형태가 부작용이 가장 적었음)
+        hotwords=", ".join(opts.vocab) if opts.vocab else None,
     )
 
     raw_segments = []
@@ -551,15 +583,30 @@ def transcribe_file(path: Path, opts: Options, progress: ProgressFn = _noop,
         words = [_Word(w.start, w.end, w.word, i)
                  for i, s in enumerate(raw_segments) for w in (s.words or [])]
         if words:
+            import voice
+            profile = voice.load_profile() if opts.use_voice else None
+            names = None
             if stereo is not None and _assign_by_channels(words, *stereo):
                 result.speaker_method = "stereo"
+                if profile is not None:
+                    me = voice.which_is_me(words, raw, profile)
+                    if me is not None:
+                        names = {me: "나", 1 - me: "상대방"}
+            elif profile is not None and voice.assign_me_other(words, raw, profile, progress, cancel):
+                result.speaker_method = "voice"
+                names = {voice.ME: "나", voice.OTHER: "상대방"}
             else:
+                if profile is not None:
+                    result.speaker_method = "voice-missing"
                 _assign_by_diarization(words, raw, opts.num_speakers, progress, cancel)
-                result.speaker_method = "diarization"
+                result.speaker_method = result.speaker_method or "diarization"
             _smooth(words)
-            result.lines = _group(words)
+            result.lines = _group(words, names)
     else:
         result.lines = [Line(s.start, s.end, s.text.strip()) for s in raw_segments if _has_content(s.text)]
+    if opts.corrections:
+        for ln in result.lines:
+            ln.text = apply_corrections(ln.text, opts.corrections)
 
     result.text = render(result, opts)
     if save:
@@ -600,11 +647,23 @@ def main_cli(argv: list[str]) -> int:
     ap.add_argument("--speakers", type=int, default=2, help="화자 수 (-1 = 자동)")
     ap.add_argument("--out", type=Path, default=None, help="저장 폴더 (기본: 원본과 같은 폴더)")
     ap.add_argument("--no-extract", action="store_true", help="이름·상호·전화번호·주소 정리 안 함")
+    ap.add_argument("--vocab", default="", help="자주 나오는 단어 (쉼표로 구분)")
+    ap.add_argument("--fix", action="append", default=[], help="자동 교정 '틀린말=>바른말' (여러 번 가능)")
+    ap.add_argument("--no-voice", action="store_true", help="등록한 내 목소리를 쓰지 않음")
+    ap.add_argument("--enroll", metavar="시작-끝[,시작-끝...]",
+                    help="첫 번째 입력 파일의 이 구간들(초)을 내 목소리로 등록하고 끝냄")
     a = ap.parse_args(argv)
+    if a.enroll:
+        import voice
+        spans = [tuple(map(float, x.split("-"))) for x in a.enroll.split(",")]
+        n = voice.enroll(a.inputs[0], spans)
+        print(f"내 목소리 등록 완료 (총 {n}개 조각)")
+        return 0
 
     opts = Options(model=a.model, timestamps=not a.no_timestamps, speakers=not a.no_speakers,
                    num_speakers=a.speakers, output_dir=a.out,
-                   extract_info=not a.no_extract)
+                   extract_info=not a.no_extract, vocab=parse_vocab(a.vocab),
+                   corrections=parse_corrections("\n".join(a.fix)), use_voice=not a.no_voice)
     files = collect_audio_files(a.inputs)
     if not files:
         print("오디오 파일을 찾지 못했습니다.")
