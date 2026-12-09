@@ -224,6 +224,48 @@ def _energy(x: np.ndarray, start: float, end: float) -> float:
     return float(np.mean(seg.astype(np.float64) ** 2)) if len(seg) else 0.0
 
 
+def _moving_avg(x: np.ndarray, n: int) -> np.ndarray:
+    if n <= 1:
+        return x
+    k = np.ones(n) / n
+    pad = n // 2
+    return np.convolve(np.pad(x, (pad, n - 1 - pad), mode="edge"), k, mode="valid")
+
+
+def normalize_loudness(x: np.ndarray, target_db: float = -20.0, max_gain_db: float = 40.0) -> np.ndarray:
+    """작게 녹음된 목소리(주로 통화 상대방)를 키우는 자동 음량 보정.
+
+    0.05초 단위로 음량을 재서, 말소리가 있는 구간은 목표 음량까지 키우고
+    무음(잡음) 구간은 잡음이 커지지 않을 만큼만 키운다.
+    """
+    hop = SAMPLE_RATE // 20
+    n = len(x) // hop
+    if n < 10:
+        return x
+    frames = x[: n * hop].astype(np.float64).reshape(n, hop)
+    power = np.mean(frames ** 2, axis=1) + 1e-12
+    frame_db = 10 * np.log10(power)
+    floor_db = float(np.percentile(frame_db, 10))         # 배경 잡음 수준
+    level_db = 10 * np.log10(_moving_avg(power, 7))       # 0.35초 평균 음량
+
+    speech_gain = np.clip(target_db - level_db, 0, max_gain_db)
+    noise_gain = np.clip(-60.0 - floor_db, 0, max_gain_db)  # 잡음은 -60dB 이하로 유지
+    # 잡음보다 6dB 이상 크면 말소리로 보기 시작해서 12dB 이상이면 완전히 말소리로 취급
+    speechness = np.clip((level_db - floor_db - 6.0) / 6.0, 0, 1)
+    gain_db = speechness * speech_gain + (1 - speechness) * np.minimum(noise_gain, speech_gain)
+    gain_db = _moving_avg(gain_db, 5)                     # 급격한 변화 방지
+    if np.max(gain_db) < 1.0:
+        return x
+
+    centers = (np.arange(n) + 0.5) * hop
+    gain = 10 ** (np.interp(np.arange(len(x)), centers, gain_db) / 20)
+    y = x.astype(np.float64) * gain
+    # 부드러운 리미터: 0.5 아래는 그대로, 그 위는 1을 넘지 않게
+    over = np.abs(y) > 0.5
+    y[over] = np.sign(y[over]) * (0.5 + 0.5 * np.tanh((np.abs(y[over]) - 0.5) / 0.5))
+    return y.astype(np.float32)
+
+
 # --------------------------------------------------------------------------- #
 # 화자 배정
 # --------------------------------------------------------------------------- #
@@ -262,48 +304,103 @@ def _assign_by_diarization(words: list[_Word], audio: np.ndarray, num_speakers: 
     import sherpa_onnx  # onnxruntime 이후에 import 해야 함 (파일 상단 주석 참고)
 
     threads = max(1, (os.cpu_count() or 4))
-    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg_path)),
-            num_threads=threads,
-        ),
-        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(emb_path), num_threads=threads),
-        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=num_speakers, threshold=0.5),
-        min_duration_on=0.3,
-        min_duration_off=0.5,
-    )
-    if not config.validate():
-        raise RuntimeError("화자 분리 모델 설정이 올바르지 않습니다 (models/diarization 폴더를 지우고 다시 시도하세요)")
-    sd = sherpa_onnx.OfflineSpeakerDiarization(config)
 
-    def cb(done: int, total: int) -> int:
-        progress("화자 구분 중", done / total if total else None)
-        return 1 if cancel.is_set() else 0
+    def diarize(k: int, label: str) -> list[tuple[float, float, int]]:
+        config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+            segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+                pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg_path)),
+                num_threads=threads,
+            ),
+            embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(emb_path), num_threads=threads),
+            clustering=sherpa_onnx.FastClusteringConfig(num_clusters=k, threshold=0.5),
+            min_duration_on=0.3,
+            min_duration_off=0.5,
+        )
+        if not config.validate():
+            raise RuntimeError("화자 분리 모델 설정이 올바르지 않습니다 (models/diarization 폴더를 지우고 다시 시도하세요)")
+        sd = sherpa_onnx.OfflineSpeakerDiarization(config)
 
-    progress("화자 구분 중", 0.0)
-    segs = sd.process(audio, callback=cb).sort_by_start_time()
-    if cancel.is_set():
-        raise Cancelled()
-    segs = [(s.start, s.end, s.speaker) for s in segs]
+        def cb(done: int, total: int) -> int:
+            progress(label, done / total if total else None)
+            return 1 if cancel.is_set() else 0
+
+        progress(label, 0.0)
+        out = sd.process(audio, callback=cb).sort_by_start_time()
+        if cancel.is_set():
+            raise Cancelled()
+        return [(x.start, x.end, x.speaker) for x in out]
+
+    # 받아쓴 말이 거의 없는 '화자'는 통화연결음·대기 음악·잡음이다.
+    word_mask = np.zeros(int(words[-1].end * 10) + 2, dtype=bool)  # 0.1초 단위
+    for w in words:
+        word_mask[int(w.start * 10): int(w.end * 10) + 1] = True
+
+    def non_speech_speakers(sg) -> set[int]:
+        total: dict[int, int] = {}
+        covered: dict[int, int] = {}
+        for st, en, spk in sg:
+            a, b = int(st * 10), int(en * 10) + 1
+            total[spk] = total.get(spk, 0) + (b - a)
+            covered[spk] = covered.get(spk, 0) + int(word_mask[a:b].sum())
+        return {spk for spk in total if covered[spk] < 0.2 * total[spk]}
+
+    segs = diarize(num_speakers, "화자 구분 중")
+    fake = non_speech_speakers(segs)
+    if fake and num_speakers > 0:
+        # 연결음이 화자 한 명 자리를 차지했으므로 한 명 늘려서 다시 나눈다.
+        segs = diarize(num_speakers + len(fake), "화자 구분 중(재시도)")
+        fake = non_speech_speakers(segs)
+    segs = [x for x in segs if x[2] not in fake]
     # 다른 화자 구간과 겹치는 1초 미만 조각은 대부분 오검출이라 버린다.
     cleaned = [s for s in segs
                if s[1] - s[0] >= 1.0
                or not any(o[2] != s[2] and min(o[1], s[1]) - max(o[0], s[0]) > 0 for o in segs)]
     segs = cleaned or segs
-    if not segs:
-        for w in words:
-            w.spk = 0
-        return
+
+    unassigned = []
     for w in words:
         best, best_ov = None, 0.0
         for s, e, spk in segs:
             ov = min(e, w.end) - max(s, w.start)
             if ov > best_ov:
                 best, best_ov = spk, ov
-        if best is None:  # 겹치는 구간이 없으면 가장 가까운 구간
-            mid = (w.start + w.end) / 2
-            best = min(segs, key=lambda x: min(abs(x[0] - mid), abs(x[1] - mid)))[2]
-        w.spk = best
+        if best is None:
+            unassigned.append(w)
+        else:
+            w.spk = best
+    if unassigned:
+        _assign_by_level(words, unassigned, audio)
+
+
+def _word_level_db(audio: np.ndarray, w: _Word) -> float:
+    """단어 구간의 음량(dB). 단어 앞뒤 무음 영향을 줄이려고 0.05초 단위 음량의 상위 20% 값을 쓴다."""
+    hop = SAMPLE_RATE // 20
+    a, b = int(w.start * SAMPLE_RATE), int(w.end * SAMPLE_RATE)
+    seg = audio[a:max(b, a + hop)].astype(np.float64)
+    n = max(1, len(seg) // hop)
+    seg = seg[: n * hop] if len(seg) >= hop else np.pad(seg, (0, hop - len(seg)))
+    power = np.mean(seg.reshape(-1, hop) ** 2, axis=1) + 1e-12
+    return float(np.percentile(10 * np.log10(power), 80))
+
+
+def _assign_by_level(words: list[_Word], unassigned: list[_Word], audio: np.ndarray) -> None:
+    """화자 분리 모델이 놓친 단어(대부분 아주 작게 녹음된 상대방 목소리)를 음량으로 배정한다.
+    통화 녹음은 내 목소리와 상대방 목소리의 크기 차이가 커서 음량이 좋은 단서가 된다."""
+    levels: dict[int, list[float]] = {}
+    for w in words:
+        if w.spk >= 0:
+            levels.setdefault(w.spk, []).append(_word_level_db(audio, w))
+    med = {spk: float(np.median(v)) for spk, v in levels.items()}
+    new_spk = max(med, default=-1) + 1
+    for w in unassigned:
+        lv = _word_level_db(audio, w)
+        if not med:
+            w.spk = 0
+            continue
+        spk = min(med, key=lambda s: abs(med[s] - lv))
+        if len(med) == 1 and med[spk] - lv > 10:
+            spk = new_spk  # 아는 화자보다 훨씬 작은 목소리 → 다른 사람
+        w.spk = spk
 
 
 def _smooth(words: list[_Word], max_run: float = 1.0) -> None:
@@ -345,14 +442,20 @@ def _group(words: list[_Word]) -> list[Line]:
     for w in words:
         name = order[w.spk]
         if (lines and lines[-1].speaker == name and w.start - lines[-1].end < 1.5
-                and len(lines[-1].text) < 250):
+                and len(lines[-1].text) < 250
+                and not lines[-1].text.rstrip().endswith((".", "?", "!"))):  # 문장이 끝나면 줄바꿈
             lines[-1].text += w.text
             lines[-1].end = w.end
         else:
             lines.append(Line(w.start, w.end, w.text, name))
     for ln in lines:
         ln.text = ln.text.strip()
-    return [ln for ln in lines if ln.text]
+    return [ln for ln in lines if _has_content(ln.text)]
+
+
+def _has_content(text: str) -> bool:
+    """'. . .'처럼 글자·숫자가 하나도 없는 결과(음성 인식 오작동)는 버린다."""
+    return any(ch.isalnum() for ch in text)
 
 
 # --------------------------------------------------------------------------- #
@@ -413,7 +516,10 @@ def transcribe_file(path: Path, opts: Options, progress: ProgressFn = _noop,
         raise Cancelled()
 
     progress("오디오 읽는 중", None)
-    audio, stereo = load_audio(path)
+    raw, stereo = load_audio(path)
+    # 받아쓰기는 음량 보정한 소리로(작은 목소리가 빠지지 않게),
+    # 화자 구분은 원본 소리로 한다(음량 차이 자체가 화자 구분 단서라서).
+    audio = normalize_loudness(raw)
     duration = len(audio) / SAMPLE_RATE
     result = Result(source=path, duration=duration)
 
@@ -442,12 +548,12 @@ def transcribe_file(path: Path, opts: Options, progress: ProgressFn = _noop,
             if stereo is not None and _assign_by_channels(words, *stereo):
                 result.speaker_method = "stereo"
             else:
-                _assign_by_diarization(words, audio, opts.num_speakers, progress, cancel)
+                _assign_by_diarization(words, raw, opts.num_speakers, progress, cancel)
                 result.speaker_method = "diarization"
             _smooth(words)
             result.lines = _group(words)
     else:
-        result.lines = [Line(s.start, s.end, s.text.strip()) for s in raw_segments if s.text.strip()]
+        result.lines = [Line(s.start, s.end, s.text.strip()) for s in raw_segments if _has_content(s.text)]
 
     result.text = render(result, opts)
     if save:
