@@ -1,0 +1,44 @@
+name: Build Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller==6.22.3
+
+      - name: Build
+        run: pyinstaller --noconfirm CallTranscriber.spec
+
+      # 빌드된 exe로 샘플 통화를 실제 변환해 본다 (모노 → 화자 분리 경로까지 검사)
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "out"
+          $p = Start-Process -FilePath "dist\CallTranscriber\CallTranscriber.exe" `
+                -ArgumentList @("--cli", "samples\sample_call.m4a", "samples\sample_call_stereo.m4a", "--model", "small", "--out", $out) `
+                -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "exe exited with $($p.ExitCode)" }
+          foreach ($f in "sample_call.txt", "sample_call_stereo.txt") {
+            $t = Get-Content -Encoding UTF8 (Join-Path $out $f) -Raw
+            Write-Output $t
+            if ($t -notmatch "화자2") { throw "$f : speaker separation missing" }
+          }
+          # 테스트하며 받은 모델은 배포물에 넣지 않는다
+          Remove-Item -Recurse -Force "dist\CallTranscriber\models" -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CallTranscriber-windows
+          path: dist/CallTranscriber

@@ -1,0 +1,7 @@
+models/
+settings.json
+build/
+dist/
+.venv/
+__pycache__/
+*.part

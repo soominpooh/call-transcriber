@@ -1,0 +1,10 @@
+# 검증된 버전 조합 (Python 3.12, Windows x64)
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+# sherpa-onnx 2.0.3 이 내장한 onnxruntime(1.28.x)과 같은 계열로 맞춰야
+# Windows에서 onnxruntime.dll 충돌이 나지 않는다.
+onnxruntime==1.28.0
+sherpa-onnx==2.0.3
+av==19.0.2
+numpy==2.5.5
+tkinterdnd2==0.7.0
